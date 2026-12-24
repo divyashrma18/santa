@@ -1,0 +1,501 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>ASCII Santa</title>
+<link rel="icon" href="data:,">
+<style>
+  html, body { margin: 0; height: 100%; background: #020308; overflow: hidden; }
+  body { display: grid; place-items: center; }
+  canvas { display: block; height: 100vh; height: 100dvh; max-width: 100vw; object-fit: contain; cursor: grab; touch-action: none; }
+  canvas:active { cursor: grabbing; }
+</style>
+</head>
+<body>
+<canvas id="c" width="1080" height="1920" role="img" aria-label="A 3D Santa made of text characters waves and holds a lantern in falling snow, above a panel of the code that draws him"></canvas>
+<script id="art">
+// ASCII Santa: a 3D point cloud drawn with letters.
+// Drag to spin, space to pause, R to restart.
+const W = 1080, H = 1920, SCENE = 1300;       // canvas, height of the scene
+const CW = 8, CH = 10;                        // one character cell
+const COLS = W / CW, ROWS = SCENE / CH, CELLS = COLS * ROWS;
+const LOOP = 20, TAU = Math.PI * 2;
+const FONT = '"SF Mono", Menlo, Consolas, "DejaVu Sans Mono", monospace';
+const { sin, cos, hypot, floor, min, max, exp, abs, sqrt, PI } = Math;
+const clamp = (v, a = 0, b = 1) => v < a ? a : v > b ? b : v;
+const smooth = (a, b, v) => { v = clamp((v - a) / (b - a)); return v * v * (3 - 2 * v); };
+const mix = (a, b, f) => a + (b - a) * f;
+
+let seed = 7;
+const rnd = () => {                           // repeatable random numbers
+  seed = seed + 0x6D2B79F5 | 0;
+  let q = Math.imul(seed ^ seed >>> 15, 1 | seed);
+  q = q + Math.imul(q ^ q >>> 7, 61 | q) ^ q;
+  return ((q ^ q >>> 14) >>> 0) / 4294967296;
+};
+const jit = a => (rnd() - 0.5) * 2 * a;
+const unit = v => { const l = hypot(...v) || 1; return v.map(a => a / l); };
+const cross = (a, b) => [a[1]*b[2] - a[2]*b[1], a[2]*b[0] - a[0]*b[2], a[0]*b[1] - a[1]*b[0]];
+
+// ---------------- paint and brushes ----------------
+const DENSITY = 7000;                         // points per unit of skin
+const RED = [0.95, 0.09, 0.08], FUR = [0.93, 0.95, 1.0];
+const SKIN = [1.0, 0.66, 0.50], ROSE = [1.0, 0.36, 0.30];
+const BLACK = [0.13, 0.14, 0.20], GOLD = [1.0, 0.74, 0.20];
+const GREEN = [0.10, 0.62, 0.28], BLUE = [0.14, 0.34, 0.95];
+const BURLAP = [0.62, 0.40, 0.20], GLOW = [1.0, 0.78, 0.36];
+const COAT = 0, SNOW = 1, FACE = 2, DARK = 3, METAL = 4, FIRE = 5, CLOTH = 6;
+const STILL = 0, WAVE = 1, SWING = 2;         // which joint moves it
+
+const pts = [];
+const bornAt = y => 1.4 + 5.2 * y / 2.75;     // boots first, hat last
+function put(p, n, col, kind, o = {}) {
+  const tone = 1 + jit(o.rough ?? 0.10);
+  const t0 = o.t0 === undefined ? bornAt(p[1]) : o.t0 + p[1] * 0.5;
+  pts.push({ p, n, col: col.map(c => c * tone), kind,
+             t0: t0 + rnd() * 0.12, joint: o.joint ?? STILL });
+}
+
+function ball(c, r, col, kind, o) {           // fibonacci ellipsoid
+  const [a, b, d] = r;
+  const area = 4 * PI * ((a*b) ** 1.6 / 3 + (a*d) ** 1.6 / 3 + (b*d) ** 1.6 / 3) ** 0.625;
+  const n = max(60, area * DENSITY | 0);
+  for (let i = 0; i < n; i++) {
+    const y = 1 - 2 * (i + 0.5) / n, q = sqrt(1 - y * y), th = i * 2.399963;
+    const u = [q * cos(th), y, q * sin(th)];
+    const p = u.map((v, k) => c[k] + v * r[k] + jit(o?.fuzz ?? 0));
+    const tint = typeof col === 'function' ? col(p) : col;
+    put(p, unit(u.map((v, k) => v / r[k])), tint, kind, o);
+  }
+}
+
+function tube(path, radius, col, kind, o = {}) {   // sweep a circle
+  const N = 80, flat = o.flat ?? 1;
+  for (let i = 0; i < N; i++) {
+    const s = i / N, e = 1e-3, a = path(s), b = path(s + e);
+    const dir = unit(b.map((v, k) => v - a[k]));
+    const len = hypot(...path(s + 1 / N).map((v, k) => v - a[k]));
+    const side = unit(cross(dir, abs(dir[2]) > 0.9 ? [0, 1, 0] : [0, 0, 1]));
+    const up = cross(side, dir);
+    const slope = (radius(s + e) - radius(s)) / (hypot(...b.map((v, k) => v - a[k])) || e);
+    const want = TAU * radius(s) * hypot(len, radius(s + 1 / N) - radius(s)) * DENSITY;
+    for (let j = floor(want + rnd()); j > 0; j--) {
+      const f = s + rnd() / N, th = rnd() * TAU, r = radius(f), c = path(f);
+      const out = side.map((v, k) => v * cos(th) + up[k] * sin(th));
+      const p = c.map((v, k) => v + out[k] * r * (k === 2 ? flat : 1) + jit(o.fuzz ?? 0));
+      put(p, unit(out.map((v, k) => v - dir[k] * slope)), col, kind, o);
+    }
+  }
+}
+const limb = (a, b, r0, r1, col, kind, o) =>
+  tube(s => a.map((v, k) => mix(v, b[k], s)), s => mix(r0, r1, s), col, kind, o);
+const ring = (c, R, r, col, kind, o = {}) =>       // a fluffy donut
+  tube(s => [c[0] + R * cos(s * TAU), c[1] + (o.tilt ?? 0) * cos(s * TAU), c[2] + R * (o.oval ?? 1) * sin(s * TAU)],
+       () => r, col, kind, o);
+
+// ======================= the santa =======================
+function body() {
+  for (const x of [-0.21, 0.21]) {            // boots and trousers
+    ball([x * 1.1, 0.11, 0.10], [0.16, 0.12, 0.26], BLACK, DARK);
+    limb([x, 0.08, 0], [x, 0.42, 0], 0.145, 0.15, BLACK, DARK);
+    limb([x, 0.42, 0], [x, 0.66, 0], 0.17, 0.2, RED, COAT);
+    ring([x, 0.41, 0], 0.14, 0.055, FUR, SNOW, { fuzz: 0.012 });
+  }
+  const girth = y => {                        // how round he is at y
+    const k = [[0.55, 0.55], [0.8, 0.61], [1.0, 0.6], [1.25, 0.52], [1.5, 0.39], [1.68, 0.18]];
+    let i = 0; while (i < 4 && y > k[i + 1][0]) i++;
+    return mix(k[i][1], k[i + 1][1], smooth(k[i][0], k[i + 1][0], y) * 0.4 + 0.6 * clamp((y - k[i][0]) / (k[i + 1][0] - k[i][0])));
+  };
+  tube(s => [0, 0.55 + 1.13 * s, 0], s => girth(0.55 + 1.13 * s), RED, COAT, { flat: 0.88 });
+  ring([0, 0.57, 0], 0.55, 0.085, FUR, SNOW, { oval: 0.88, fuzz: 0.018 });
+  for (let i = 0; i < 2600; i++) {            // white trim down the front
+    const y = 0.6 + rnd() * 0.9, x = jit(0.07), z = 0.88 * sqrt(girth(y) ** 2 - x * x) + 0.035;
+    put([x, y, z], unit([x * 4, 0.1, 1]), FUR, SNOW);
+  }
+  for (let i = 0; i < 9000; i++) {            // belt
+    const y = 0.89 + rnd() * 0.15, a = rnd() * TAU, r = girth(y) + 0.045;
+    put([r * cos(a), y, 0.88 * r * sin(a)], [cos(a), 0, sin(a)], BLACK, DARK);
+  }
+  for (let i = 0; i < 6000; i++) {            // gold buckle
+    const x = jit(0.15), y = jit(0.115);
+    if (abs(x) < 0.085 && abs(y) < 0.055) continue;
+    put([x, 0.965 + y, 0.60], [x, y, 1], GOLD, METAL);
+  }
+}
+
+function head() {
+  const blush = p => {                        // rosy cheeks, fading out
+    const f = p[2] > 0 ? smooth(0.11, 0.02, hypot(abs(p[0]) - 0.185, p[1] - 1.875)) * 0.75 : 0;
+    return SKIN.map((v, k) => mix(v, ROSE[k], f));
+  };
+  ball([0, 1.90, 0.03], [0.30, 0.31, 0.29], blush, FACE, { rough: 0.04 });
+  ball([0, 1.885, 0.36], [0.07, 0.062, 0.07], ROSE, FACE);
+  ball([0, 1.88, -0.07], [0.325, 0.31, 0.27], FUR, SNOW, { fuzz: 0.015 });  // hair
+  for (const x of [-1, 1]) {
+    ball([x * 0.115, 1.968, 0.30], [0.03, 0.036, 0.03], [0.03, 0.03, 0.06], DARK);
+    ball([x * 0.115 - 0.012, 1.985, 0.335], [0.011, 0.011, 0.008], [1.6, 1.6, 1.7], SNOW);
+    ball([x * 0.12, 2.062, 0.31], [0.07, 0.022, 0.04], FUR, SNOW);
+    tube(s => [x * (0.02 + 0.25 * s), 1.805 - 0.075 * sin(s * 2.4) + 0.05 * s, 0.37 - 0.13 * s * s],
+         s => 0.066 * (1 - s * 0.75), [1.15, 1.17, 1.2], SNOW, { fuzz: 0.008 });     // moustache
+    ball([x * 0.27, 1.84, 0.02], [0.07, 0.20, 0.14], FUR, SNOW, { fuzz: 0.015 });
+  }
+  ball([0, 1.725, 0.36], [0.06, 0.032, 0.035], [0.55, 0.06, 0.07], FACE);
+  const curl = p => FUR.map(c => c * (0.72 + 0.18 * sin(p[0] * 42 + sin(p[1] * 22) * 1.6)));
+  ball([0, 1.56, 0.15], [0.31, 0.34, 0.24], curl, SNOW, { fuzz: 0.018 });   // beard
+  ring([0, 2.185, 0], 0.275, 0.075, FUR, SNOW, { fuzz: 0.016, tilt: 0.02 });
+  const flop = s => [0.46 * s * s, 2.19 + 0.66 * s - 0.36 * s ** 3, -0.04 * s];
+  tube(flop, s => 0.285 * (1 - s) ** 0.75 + 0.035, RED, COAT);             // hat
+  ball([0.49, 2.47, -0.04], [0.105, 0.105, 0.105], FUR, SNOW, { fuzz: 0.016 });
+}
+
+const ELBOW = [-0.74, 1.36, 0.10], HAND = [0.80, 1.02, 0.42];
+const LAMP = [0.80, 0.66, 0.42];
+function arms() {
+  const w = { joint: WAVE };
+  limb([-0.30, 1.46, 0], ELBOW, 0.17, 0.15, RED, COAT);
+  ball(ELBOW, [0.15, 0.15, 0.15], RED, COAT);
+  limb(ELBOW, [-0.86, 1.78, 0.14], 0.15, 0.125, RED, COAT, w);
+  ring([-0.87, 1.80, 0.14], 0.10, 0.06, FUR, SNOW, { ...w, fuzz: 0.012 });
+  ball([-0.91, 2.00, 0.15], [0.115, 0.15, 0.085], GREEN, CLOTH, w);        // mitten
+  ball([-0.785, 1.93, 0.16], [0.05, 0.085, 0.05], GREEN, CLOTH, w);
+  limb([0.30, 1.46, 0], [0.66, 1.18, 0.10], 0.17, 0.15, RED, COAT);
+  ball([0.66, 1.18, 0.10], [0.15, 0.15, 0.15], RED, COAT);
+  limb([0.66, 1.18, 0.10], [0.78, 1.06, 0.34], 0.15, 0.125, RED, COAT);
+  ball([0.775, 1.065, 0.32], [0.15, 0.14, 0.085], FUR, SNOW, { fuzz: 0.012 });
+  ball(HAND, [0.105, 0.105, 0.115], GREEN, CLOTH);
+}
+
+function lantern() {                          // his north star
+  const o = { joint: SWING }, [x, y, z] = LAMP;
+  ring([x, y + 0.17, z], 0.07, 0.02, GOLD, METAL, o);
+  limb([x, y + 0.13, z], [x, y + 0.24, z], 0.13, 0.02, GOLD, METAL, o);
+  limb([x, y - 0.17, z], [x, y - 0.12, z], 0.14, 0.13, GOLD, METAL, o);
+  ball([x, y, z], [0.095, 0.125, 0.095], GLOW, FIRE, o);
+  for (let i = 0; i < 4; i++) {
+    const a = i * PI / 2 + 0.7, u = x + 0.12 * cos(a), v = z + 0.12 * sin(a);
+    limb([u, y - 0.14, v], [u, y + 0.14, v], 0.014, 0.014, GOLD, METAL, o);
+  }
+}
+
+function box(c, s, spin, col, bow, t0) {      // a present
+  const ca = cos(spin), sa = sin(spin), o = { t0 };
+  for (let f = 0; f < 5; f++) for (let i = 4 * s * s * DENSITY | 0; i > 0; i--) {
+    const a = jit(1), b = jit(1), tape = abs(a) < 0.2 || f === 4 && abs(b) < 0.2;
+    const q = [[1, b, a], [-1, b, a], [a, b, 1], [a, b, -1], [a, 1, b]][f];
+    const n = [[1, 0, 0], [-1, 0, 0], [0, 0, 1], [0, 0, -1], [0, 1, 0]][f];
+    const turn = v => [v[0] * ca + v[2] * sa, v[1], v[2] * ca - v[0] * sa];
+    const p = turn(q).map((v, k) => c[k] + v * s);
+    put(p, turn(n), tape ? bow : col, tape ? METAL : CLOTH, o);
+  }
+  for (const k of [-1, 1])
+    ball([c[0] + k * 0.055 * ca, c[1] + s + 0.04, c[2] - k * 0.055 * sa], [0.06, 0.04, 0.04], bow, METAL, o);
+}
+
+function presents() {
+  const o = { t0: 6.7, rough: 0.22 };         // the sack, then the gifts
+  ball([-0.92, 0.40, -0.42], [0.42, 0.44, 0.38], BURLAP, CLOTH, o);
+  limb([-0.92, 0.74, -0.42], [-0.90, 0.98, -0.40], 0.20, 0.27, BURLAP, CLOTH, o);
+  ring([-0.92, 0.76, -0.42], 0.19, 0.035, GOLD, METAL, o);
+  box([-0.98, 1.02, -0.44], 0.13, 0.5, BLUE, FUR, 7.3);
+  tube(s => [-0.72 + (s > 0.6 ? 0.09 - 0.09 * cos((s - 0.6) * 7.8) : 0), 0.85 + (s < 0.6 ? s * 0.6 : 0.36 + 0.09 * sin((s - 0.6) * 7.8)), -0.35],
+       () => 0.032, FUR, METAL, { t0: 7.4 });  // candy cane
+  box([-0.80, 0.16, 0.52], 0.16, 0.4, BLUE, FUR, 7.5);
+  box([0.92, 0.19, -0.42], 0.19, 0.9, GREEN, GOLD, 7.7);
+  box([0.45, 0.13, -0.85], 0.13, 0.2, RED, FUR, 7.9);
+  box([-0.28, 0.17, -0.98], 0.17, 0.7, GOLD, RED, 8.1);
+}
+
+body(); head(); arms(); lantern(); presents();
+
+// ---------------- snow that settles on whatever faces the sky ----------------
+const roof = new Map(), spot = p => floor(p[0] * 22) * 999 + floor(p[2] * 22);
+for (const q of pts) roof.set(spot(q.p), max(roof.get(spot(q.p)) ?? -9, q.p[1]));
+for (const q of pts) {
+  const open = q.joint === STILL && q.n[1] > 0.35 && q.p[1] > roof.get(spot(q.p)) - 0.05;
+  q.cover = open && q.kind !== FACE ? 8.5 + 9.5 * rnd() ** 0.8 / (0.5 + q.n[1]) : 99;
+}
+
+// pack everything into flat arrays so the frame loop stays quick
+const N = pts.length;
+const P = new Float32Array(N * 3), NN = new Float32Array(N * 3), C = new Float32Array(N * 3);
+const T0 = new Float32Array(N), COVER = new Float32Array(N), LUCK = new Float32Array(N);
+const KIND = new Uint8Array(N), JOINT = new Uint8Array(N);
+pts.forEach((q, i) => {
+  P.set(q.p, i * 3); NN.set(q.n, i * 3); C.set(q.col, i * 3);
+  T0[i] = q.t0; COVER[i] = q.cover; LUCK[i] = rnd(); KIND[i] = q.kind; JOINT[i] = q.joint;
+});
+pts.length = 0;
+
+// 1000 snowflakes; each falls a whole number of times per loop, so it is seamless
+const FLAKES = Array.from({ length: 1000 }, () => ({
+  x: jit(3.4), z: jit(3.4), y: rnd() * 4.6, laps: 2 + floor(rnd() * 3),
+  sway: 0.04 + rnd() * 0.12, beat: 1 + floor(rnd() * 5), ph: rnd() * TAU, size: rnd() }));
+const STARS = Array.from({ length: 90 }, () => [floor(rnd() * COLS), floor(rnd() * ROWS * 0.6), rnd()]);
+
+// ---------------- letters ----------------
+const RAMP = {
+  [COAT]: '.:-=+HO', [SNOW]: '.:=+o%&@', [FACE]: '.:-=+o%%', [DARK]: '..::-=+#',
+  [METAL]: '.:-+*#$@', [FIRE]: '*%@@', [CLOTH]: '.:-=+*x%' };
+const GLYPHS = {};
+{
+  const g = document.createElement('canvas'); g.width = CW; g.height = CH;
+  const x = g.getContext('2d', { willReadFrequently: true });
+  x.font = `bold 13px ${FONT}`; x.textAlign = 'center'; x.textBaseline = 'middle'; x.fillStyle = '#fff';
+  for (const ch of new Set(Object.values(RAMP).join('') + '.:-=+*|\\/o ')) {
+    x.clearRect(0, 0, CW, CH); x.fillText(ch, CW / 2, CH / 2 + 0.5);
+    const d = x.getImageData(0, 0, CW, CH).data;
+    GLYPHS[ch] = Float32Array.from({ length: CW * CH }, (_, i) => d[i * 4 + 3] / 255);
+  }
+}
+
+// ---------------- camera ----------------
+const D = 6.4, F = 345 * D, PITCH = 0.2, LOOK = 1.2, CX = W / 2, CY = 640;
+const cp = cos(PITCH), sp = sin(PITCH);
+const depth = new Float32Array(CELLS), R = new Float32Array(CELLS), G = new Float32Array(CELLS), B = new Float32Array(CELLS);
+const glyph = new Array(CELLS), solid = new Float32Array(CELLS);
+const bloom = [0, 1, 2].map(() => new Float32Array(CELLS)), tmp = new Float32Array(CELLS);
+const canvas = document.getElementById('c'), ctx = canvas.getContext('2d');
+const img = ctx.createImageData(W, SCENE);
+img.data.fill(255);
+
+// he spins once per loop, but lingers while he faces you
+const spin = t => { const u = TAU * (t - 9.6) / LOOP; return u - 0.62 * sin(u); };
+
+function blur(a, r) {                         // box blur, across then down
+  for (let pass = 0; pass < 2; pass++) {
+    const n = pass ? ROWS : COLS, m = pass ? COLS : ROWS, step = pass ? COLS : 1, hop = pass ? 1 : COLS;
+    for (let j = 0; j < m; j++) {
+      let s = 0; const o = j * hop;
+      for (let i = -r; i < n; i++) {
+        if (i + r < n) s += a[o + (i + r) * step];
+        if (i - r - 1 >= 0) s -= a[o + (i - r - 1) * step];
+        if (i >= 0) tmp[o + i * step] = s / (2 * r + 1);
+      }
+    }
+    a.set(tmp);
+  }
+}
+
+function scene(t, extra) {
+  const th = spin(t) + extra, c = cos(th), s = sin(th);
+  const leave = 18.4, hot = smooth(7.9, 8.5, t) * (1 - smooth(19.0, 19.6, t));
+  const flick = hot * (1 + 0.07 * sin(t * TAU * 2.3) + 0.05 * sin(t * TAU * 5.1));
+  depth.fill(1e9); R.fill(0); G.fill(0); B.fill(0); solid.fill(0); glyph.fill(' ');
+  bloom.forEach(b => b.fill(0));
+  let letters = 0, flakes = 0;
+
+  const ink = (i, ch, r, g, b) => { glyph[i] = ch; R[i] = r; G[i] = g; B[i] = b; };
+  for (const [x, y, v] of STARS) {
+    const b = 0.18 + 0.3 * v * (0.6 + 0.4 * sin(TAU * t / LOOP * floor(3 + v * 9) + v * 40));
+    ink(y * COLS + x, '.', b, b, b * 1.25);
+  }
+
+  // moving joints: the waving forearm, the swinging lantern
+  const hello = smooth(7.6, 8.3, t) * (1 - smooth(14.2, 15.2, t));
+  const wa = hello * (0.12 + 0.42 * sin((t - 7.6) * TAU * 0.95)), wc = cos(wa), ws = sin(wa);
+  const sa = 0.10 * sin(t * TAU * 0.4), sc = cos(sa), ss = sin(sa);
+  const lx = LAMP[0] + ss * 0.36, ly = LAMP[1], lz = LAMP[2];
+
+  // ground: a disc of snow that spreads out from the centre
+  const front = (t - 0.25) * 3.6, melt = 1 - smooth(19.1, 19.93, t);
+  for (let y = floor(ROWS * 0.45); y < ROWS; y++) for (let x = 0; x < COLS; x++) {
+    const dx = (x * CW + 4 - CX) / F, dy = (CY - y * CH - 5) / F, k = sp - dy * cp;
+    if (k <= 0) continue;
+    const d = (LOOK + D * sp) / k, gx = dx * d, gz = (D - d) * cp - dy * d * sp, rr = hypot(gx, gz);
+    if (rr > 3.5 || rr > front) continue;
+    const ux = gx * c - gz * s, uz = gx * s + gz * c;        // spin with him
+    const drift = sin(ux * 2.3 + sin(uz * 1.7) * 1.5) * sin(uz * 2.9 + ux) * 0.5 + 0.5;
+    const grain = sin(floor(ux * 26) * 12.99 + floor(uz * 26) * 78.23) * 43758.5;
+    const sand = grain - floor(grain), pool = exp(-rr * rr * 0.34);
+    let v = (0.10 + 0.34 * pool + 0.10 * drift + 0.10 * sand) * (1 - 0.6 * exp(-rr * rr * 3.2)) * smooth(3.5, 2.3, rr) * melt;
+    const edge = exp(-(front - rr) * 2.6) * melt, lamp = flick * 0.75 / (1 + 5 * ((ux - lx) ** 2 + (uz - lz) ** 2));
+    v += edge * 0.9;
+    const i = y * COLS + x;
+    if (v + lamp < 0.05) continue;
+    ink(i, '.:-=+o%%'[min(7, (v + lamp) * 8 + sand * 1.3 | 0)], v * 0.80 + lamp, v * 0.87 + lamp * 0.66, v * 1.12 + lamp * 0.26);
+    solid[i] = 0.10; depth[i] = d + 0.03; letters++;
+    if (edge > 0.3) for (let q = 0; q < 3; q++) bloom[q][i] += edge * 0.35;
+  }
+
+  // santa: every point, turned, lit, and dropped into a cell
+  for (let i = 0, j = 0; i < N; i++, j += 3) {
+    const age = t - T0[i];
+    if (age < 0) continue;
+    let x = P[j], y = P[j + 1], z = P[j + 2], nx = NN[j], ny = NN[j + 1], nz = NN[j + 2], a, b;
+    if (JOINT[i] === WAVE) {
+      a = x - ELBOW[0]; b = y - ELBOW[1]; x = ELBOW[0] + a * wc - b * ws; y = ELBOW[1] + a * ws + b * wc;
+      a = nx; nx = a * wc - ny * ws; ny = a * ws + ny * wc;
+    } else if (JOINT[i] === SWING) {
+      a = x - HAND[0]; b = y - HAND[1]; x = HAND[0] + a * sc - b * ss; y = HAND[1] + a * ss + b * sc;
+    }
+    const gone = t - leave - 0.45 * (1 - y / 2.8) - LUCK[i] * 0.45;       // blown away as snow
+    if (gone > 0) {
+      if (gone > 0.25 + LUCK[i] * 0.5 || (i & 3) || (i * 0.618) % 1 > melt) continue;
+      x += gone * (0.8 + LUCK[i]); y += gone * gone * 2 + gone * 0.5 * sin(i); z += gone * sin(i * 1.7) * 0.8;
+    }
+    const VX = nx * c + nz * s, vz = -nx * s + nz * c, VY = ny * cp - vz * sp, VZ = ny * sp + vz * cp;
+    if (VZ < -0.05 && gone <= 0) continue;                                // faces away
+    const wx = x * c + z * s, wz = -x * s + z * c, yy = y - LOOK;
+    const dist = D - (yy * sp + wz * cp), q = F / dist;
+    const px = (CX + wx * q) / CW | 0, py = (CY - (yy * cp - wz * sp) * q) / CH | 0;
+    if (px < 0 || py < 0 || px >= COLS || py >= ROWS) continue;
+    const k = py * COLS + px;
+    if (dist >= depth[k]) continue;
+    depth[k] = dist;
+
+    let cr = C[j], cg = C[j + 1], cb = C[j + 2], kind = KIND[i];
+    if (t > COVER[i] || gone > 0) { cr = 0.93; cg = 0.96; cb = 1.04; kind = SNOW; }
+    const key = max(0, -0.46 * VX + 0.56 * VY + 0.69 * VZ);               // moonlight, upper left
+    const rim = (1 - clamp(VZ)) ** 3 * 0.42;
+    const ex = lx - x, ey = ly - y, ez = lz - z, e2 = ex * ex + ey * ey + ez * ez;
+    const warm = flick * 0.62 * max(0, 0.25 + (ex * nx + ey * ny + ez * nz) / sqrt(e2 + 0.01)) / (0.25 + e2 * 2.6);
+    let lit = (0.13 + 0.95 * key) * (gone > 0 ? 0.3 + 0.7 * melt : 1);
+    if (kind === FACE) lit = 0.42 + 0.62 * key;                           // keep the face readable
+    if (kind === METAL || kind === DARK) lit += 0.7 * key ** 14;
+    let r = cr * (lit + warm) + rim * 0.40, g = cg * (lit + warm * 0.72) + rim * 0.52, bl = cb * (lit + warm * 0.34) + rim * 0.85;
+    let level = lit + warm + rim * 0.5;
+    if (kind === FIRE) { r = mix(0.3, 1.0, flick); g = mix(0.22, 0.80, flick); bl = mix(0.12, 0.34, flick); level = 0.4 + flick; }
+    const heat = exp(-age * 4.5);                                         // white-hot when new
+    r += heat; g += heat; bl += heat * 1.05; level += heat;
+    const ramp = RAMP[kind], n = ramp.length;
+    let idx = min(n - 1, level * n * 0.92 | 0);
+    if (kind === COAT && idx >= 5) idx = 5 + (px & 1);                    // HOHOHO
+    ink(k, ramp[idx], r, g, bl); solid[k] = 0.30;
+    for (let m = 0; m < 3; m++) bloom[m][k] = heat * 0.35;
+    if (kind === FIRE) { bloom[0][k] = 1.5 * flick; bloom[1][k] = 0.92 * flick; bloom[2][k] = 0.26 * flick; }
+    else if (kind === METAL && key > 0.93) { bloom[0][k] += 0.35; bloom[1][k] += 0.25; }
+  }
+  for (let i = COLS; i < CELLS - COLS; i++) {                             // darn pinholes
+    const a = i - 1, b = i + 1, u = i - COLS, v = i + COLS, d = depth[i] - 0.2;
+    if (t < leave && depth[a] < d && depth[b] < d && depth[u] < d && depth[v] < d) {
+      ink(i, glyph[u], R[a], G[a], B[a]); solid[i] = solid[a]; depth[i] = depth[a];
+    }
+  }
+  for (let i = 0; i < CELLS; i++) if (solid[i] > 0.2) letters++;
+
+  // lantern flare
+  const fx = lx * c + lz * s, fz = -lx * s + lz * c, fy = ly - LOOK, fd = D - (fy * sp + fz * cp);
+  const lc = (CX + fx * F / fd) / CW | 0, lr = (CY - (fy * cp - fz * sp) * F / fd) / CH | 0;
+  if (flick > 0.05 && lc > 0 && lc < COLS && lr < ROWS && depth[lr * COLS + lc] > fd - 0.22)
+    for (const [ax, ay, ch, len] of [[1, 0, '-', 28], [-1, 0, '-', 28], [0, 1, '|', 20], [0, -1, '|', 22],
+                                     [1, 1, '\\', 14], [-1, -1, '\\', 14], [1, -1, '/', 14], [-1, 1, '/', 14]])
+      for (let k = 3; k < len * flick; k++) {
+        const x = lc + ax * k, y = lr + ay * k, f = max(0, 1 - k / len) ** 0.9 * flick;
+        if (x < 0 || x >= COLS || y < 0 || y >= ROWS) continue;
+        const i = y * COLS + x;
+        if (f * 1.1 > R[i] * 0.6) ink(i, ch, max(R[i] * 0.5, f * 1.3), max(G[i] * 0.5, f * 0.95), max(B[i] * 0.5, f * 0.36));
+        bloom[0][i] += f * 0.35; bloom[1][i] += f * 0.22;
+      }
+
+  // falling snow, hidden behind him when it should be
+  for (const f of FLAKES) {
+    const y = 4.0 - (f.y + 4.6 * f.laps * t / LOOP) % 4.6;
+    if (y < 0) continue;
+    const x = f.x + f.sway * sin(TAU * f.beat * t / LOOP + f.ph) * 2, z = f.z, yy = y - LOOK;
+    const dist = D - (yy * sp + z * cp), q = F / dist;
+    const px = (CX + x * q) / CW | 0, py = (CY - (yy * cp - z * sp) * q) / CH | 0;
+    if (px < 0 || py < 0 || px >= COLS || py >= ROWS) continue;
+    const i = py * COLS + px;
+    if (dist > depth[i]) continue;
+    const near = clamp((8.6 - dist) / 4.6), v = 0.28 + 0.75 * near * (0.5 + f.size * 0.5);
+    flakes++; solid[i] *= 0.5;
+    ink(i, near * f.size > 0.52 ? '*' : near > 0.45 ? 'o' : '.', v * 0.92, v * 0.96, v * 1.1);
+    if (near * f.size > 0.52) for (let m = 0; m < 3; m++) bloom[m][i] += 0.14;
+  }
+
+  // two blurs, a tight one and a wide one, make the glow
+  const px = img.data;
+  const wide = bloom.map(b => { blur(b, 1); const w = b.slice(); blur(w, 5); blur(w, 6); return w; });
+  for (let y = 0, i = 0; y < ROWS; y++) for (let x = 0; x < COLS; x++, i++) {
+    const g = GLYPHS[glyph[i]], f = solid[i], h = y / ROWS;
+    const b0 = 2 + bloom[0][i] * 22 + wide[0][i] * 300, b1 = 5 + 4 * h + bloom[1][i] * 22 + wide[1][i] * 300;
+    const b2 = 15 + 7 * h + bloom[2][i] * 22 + wide[2][i] * 300;
+    const r = R[i] * 245, gg = G[i] * 245, b = B[i] * 245;
+    for (let v = 0, k = 0; v < CH; v++) {
+      let o = ((y * CH + v) * W + x * CW) * 4;
+      for (let u = 0; u < CW; u++, k++, o += 4) {
+        const a = f + (1 - f) * g[k];
+        px[o] = b0 + r * a; px[o + 1] = b1 + gg * a; px[o + 2] = b2 + b * a;
+      }
+    }
+  }
+  ctx.putImageData(img, 0, 0);
+  return { letters, flakes, angle: ((th * 360 / TAU) % 360 + 360) % 360 };
+}
+
+// ---------------- the panel types this very file ----------------
+const LINES = document.getElementById('art').textContent.split('\n');
+const FIRST = LINES.findIndex(l => l.includes('= the santa =')) + 1;
+const COUNT = []; let total = 0;
+for (let i = FIRST; i < LINES.length; i++) { COUNT[i] = total; total += max(3, LINES[i].trimStart().length); }
+const TOKEN = /(\/\/.*)|('[^']*'|`[^`]*`)|\b(const|let|function|for|if|of|return|while|continue|else|typeof|new)\b|\b(\d+\.?\d*)\b|([A-Za-z_]\w*)(?=\()|([^\w\s]|\w+|\s+)/g;
+const INK = [, '#5d6270', '#9fd28b', '#ff7a90', '#ffb366', '#86aef5', '#dde1ea'];
+
+function panel(t) {
+  const LH = 44, top = SCENE, x0 = 92, typed = t * 230;
+  let cur = FIRST; while (COUNT[cur + 1] <= typed) cur++;
+  const line = LINES[cur], pad = line.length - line.trimStart().length;
+  const frac = typed - COUNT[cur], shown = line.slice(0, pad + floor(frac));
+  const scroll = cur - 1 + smooth(0, 9, frac);
+  ctx.fillStyle = '#060609'; ctx.fillRect(0, top, W, H - top);
+  ctx.save(); ctx.beginPath(); ctx.rect(0, top, W, H - top); ctx.clip();
+  ctx.font = `25px ${FONT}`; ctx.textBaseline = 'middle'; ctx.textAlign = 'left';
+  const adv = ctx.measureText('0').width, rowY = i => top + 430 + (i - scroll) * LH;
+  ctx.fillStyle = '#2a0c10'; ctx.fillRect(0, rowY(cur) - LH / 2, W, LH);
+  for (let i = cur - 11; i < cur + 5; i++) {
+    const y = rowY(i), text = i < cur ? LINES[i] : i === cur ? shown : '';
+    ctx.globalAlpha = clamp((y - top) / 90, 0.12, 1);
+    ctx.fillStyle = i === cur ? '#c9cdd8' : '#474b57'; ctx.textAlign = 'right';
+    ctx.fillText(i + 1, 66, y); ctx.textAlign = 'left';
+    for (const m of text.matchAll(TOKEN)) {
+      let k = 1; while (m[k] === undefined) k++;
+      ctx.fillStyle = INK[k]; ctx.fillText(m[0], x0 + m.index * adv, y);
+    }
+  }
+  ctx.globalAlpha = 1; ctx.fillStyle = '#ff5a5f';
+  ctx.fillRect(min(x0 + shown.length * adv + 2, W - 18), rowY(cur) - 16, 14, 32);
+  ctx.restore();
+  ctx.fillStyle = '#2a2d38'; ctx.fillRect(0, top, W, 2);
+}
+
+function hud(t, info) {
+  ctx.font = `21px ${FONT}`; ctx.textBaseline = 'alphabetic'; ctx.textAlign = 'left';
+  const fade = ctx.createLinearGradient(0, SCENE - 190, 0, SCENE);
+  fade.addColorStop(0, '#04071200'); fade.addColorStop(1, '#040712ee');
+  ctx.fillStyle = fade; ctx.fillRect(0, SCENE - 190, W, 190);
+  ctx.fillStyle = '#9297a6';
+  ctx.fillText(`ascii santa · ${info.flakes} snowflakes`, 24, SCENE - 122);
+  ctx.fillText(`rotation ${info.angle.toFixed(2).padStart(6, '0')}°`, 24, SCENE - 91);
+  ctx.fillText(`letters ${info.letters.toLocaleString('en-US')}`, 24, SCENE - 60);
+  ctx.fillStyle = '#c3c7d2'; ctx.fillText('santa.html', 14, SCENE - 18);
+  ctx.textAlign = 'right'; ctx.fillText('running · 30 fps', W - 14, SCENE - 18);
+  ctx.fillStyle = '#ff7a80'; ctx.fillText(`t ${t.toFixed(2).padStart(5, '0')}s`, W - 24, 40);
+}
+
+let drag = 0;
+function renderAt(t) { const info = scene(t, drag); panel(t); hud(t, info); return info; }
+
+// ---------------- play ----------------
+const still = new URLSearchParams(location.search).has('still');   // for exporting frames
+let clock = 0, last = null, paused = false, held = null;
+function tick(now) {
+  if (last !== null && !paused) clock = (clock + min(0.1, (now - last) / 1000)) % LOOP;
+  last = now;
+  if (held === null) drag *= 0.97;                                 // ease back to the show
+  renderAt(floor(clock * 30) / 30);
+  requestAnimationFrame(tick);
+}
+canvas.addEventListener('pointerdown', e => { held = e.clientX; canvas.setPointerCapture(e.pointerId); });
+canvas.addEventListener('pointermove', e => { if (held !== null) { drag += (e.clientX - held) * 0.01; held = e.clientX; } });
+for (const n of ['pointerup', 'pointercancel']) canvas.addEventListener(n, () => {
+  held = null; drag = ((drag + PI) % TAU + TAU) % TAU - PI;
+});
+addEventListener('keydown', e => {
+  if (e.code === 'Space') { paused = !paused; e.preventDefault(); }
+  if (e.key === 'r' || e.key === 'R') clock = 0;
+});
+if (!still) requestAnimationFrame(tick);
+</script>
+</body>
+</html>
